@@ -296,21 +296,24 @@ FLAT_SPECS = {
             "required": ["query"],
         },
     },
-    # terminal_run / terminal_file: this proxy's own tools over the Open
-    # Terminal REST API (handlers at the bottom of the flat section). The
-    # description says what the machine IS, because "run a command" alone gets
-    # the model to guess paths and shells.
+    # openterminal_run / openterminal_file: this proxy's own tools over the Open
+    # Terminal REST API (handlers at the bottom of the flat section). The names
+    # say which product they belong to, and the description says what the
+    # machine IS, because "run a command" alone gets the model to guess paths
+    # and shells.
     #
-    # `required` is empty on terminal_run on purpose: the same tool also reads
+    # `required` is empty on openterminal_run on purpose: the same tool also reads
     # the output of a command started earlier (process_id), and a schema that
     # demands `command` makes the model invent one when it only wants to poll.
     # The handler refuses a call with neither and says what is missing.
-    "terminal_run": {
-        "description": ("Run a shell command on the Linux machine that hosts this stack "
-                        "(sh, user 1000, cwd /home/user) and return its output and exit "
-                        "code: inspect files, run scripts, check a service. A command "
-                        "still running after `wait` seconds keeps going - call again with "
-                        "its process_id to read the new output."),
+    "openterminal_run": {
+        "description": ("Open Terminal: run a shell command in the `open-terminal` "
+                        "container (the terminal of the media host, the same one Open "
+                        "WebUI's terminal panel uses; sh, user 1000, cwd /home/user) and "
+                        "return its output and exit code: inspect files, run scripts, "
+                        "check a service. A command still running after `wait` seconds "
+                        "keeps going - call again with its process_id to read the new "
+                        "output."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -328,10 +331,12 @@ FLAT_SPECS = {
             "required": [],
         },
     },
-    "terminal_file": {
-        "description": ("Read or write a text file on the Linux machine that hosts this "
-                        "stack. read returns the text (start_line/end_line select a range); "
-                        "write overwrites the file and creates the parent directories."),
+    "openterminal_file": {
+        "description": ("Open Terminal: read or write a text file in the `open-terminal` "
+                        "container, through the Open Terminal REST API (same machine and "
+                        "credentials as openterminal_run). read returns the text "
+                        "(start_line/end_line select a range); write overwrites the file "
+                        "and creates the parent directories."),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -384,7 +389,7 @@ TERMINAL_WAIT_MAX = float(os.environ.get("MCP_LITE_TERMINAL_WAIT_MAX", "120"))
 # 1400, just under the router's TOOL_RESULT_MAX_CHARS (1500): a result this
 # proxy has already shaped is not cut a second time on the way to the model.
 TERMINAL_MAX_OUTPUT = int(os.environ.get("MCP_LITE_TERMINAL_OUTPUT", "1400"))
-TERMINAL_TOOLS = ("terminal_run", "terminal_file")
+TERMINAL_TOOLS = ("openterminal_run", "openterminal_file")
 
 
 def log(msg):
@@ -413,7 +418,7 @@ DEAD_SESSION_RE = re.compile(
 
 # Tools it is safe to run a second time after a heal: the first attempt died
 # before the child could answer, and re-running a read cannot duplicate a side
-# effect. Anything else (send_message, terminal_run, klaket submit, ...) gets a
+# effect. Anything else (send_message, openterminal_run, klaket submit, ...) gets a
 # "call again" error instead of a silent duplicate.
 HEAL_RETRY_TOOLS = {
     name.strip() for name in os.environ.get(
@@ -1902,7 +1907,7 @@ def _terminal_run(arguments):
     else:
         command = str(arguments.get("command") or "").strip()
         if not command:
-            raise RpcError("terminal_run needs a 'command', or the 'process_id' of a "
+            raise RpcError("openterminal_run needs a 'command', or the 'process_id' of a "
                            "command started before")
         wait = _terminal_wait(arguments.get("wait"))
         payload = {"command": command}
@@ -1930,13 +1935,13 @@ def _terminal_file(arguments):
     action = str(arguments.get("action") or "read").strip().lower()
     path = str(arguments.get("path") or "").strip()
     if action not in ("read", "write"):
-        raise RpcError("terminal_file action must be 'read' or 'write'")
+        raise RpcError("openterminal_file action must be 'read' or 'write'")
     if not path:
-        raise RpcError("terminal_file needs a 'path'")
+        raise RpcError("openterminal_file needs a 'path'")
     if action == "write":
         content = arguments.get("content")
         if content is None:
-            raise RpcError("terminal_file action=write needs 'content'")
+            raise RpcError("openterminal_file action=write needs 'content'")
         content = str(content)
         data = _terminal_call("/files/write", {"path": path, "content": content})
         return _text_result("wrote %s bytes to %s"
@@ -1974,10 +1979,10 @@ def _terminal_file(arguments):
 # hand-written one in FLAT_SPECS, the handler runs the real tools above (or
 # talks to the terminal API). They are advertised on the flat surface, so
 # `flat_tools` must not drop them for being absent from the catalogue.
-PROXY_TOOLS = {"search_and_read", "terminal_run", "terminal_file"}
+PROXY_TOOLS = {"search_and_read", "openterminal_run", "openterminal_file"}
 PROXY_HANDLERS = {"search_and_read": _search_and_read,
-                  "terminal_run": _terminal_run,
-                  "terminal_file": _terminal_file}
+                  "openterminal_run": _terminal_run,
+                  "openterminal_file": _terminal_file}
 
 
 def handle_tool_call(name, arguments):

@@ -729,7 +729,7 @@ services:
       # hand-written minimal schemas (search_and_read is the proxy's own: it
       # runs the other two); the rest get a compact one derived from the
       # catalogue.
-      MCP_LITE_FLAT_TOOLS: "web_search,web_url_read,search_and_read,send_message,read_image,chroma_query_documents,terminal_run,terminal_file"
+      MCP_LITE_FLAT_TOOLS: "web_search,web_url_read,search_and_read,send_message,read_image,chroma_query_documents,openterminal_run,openterminal_file"
       # Measured on Open WebUI chat 0407eb2f ("cerca sul web chi è Gerry Scotti",
       # 252 s and six model hops): a 300-char snippet of the Wikipedia lead was
       # cut before the fact asked for, so the model opened the page anyway.
