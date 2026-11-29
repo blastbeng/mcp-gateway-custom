@@ -37,6 +37,7 @@ Stdlib only (no deps). Run: python3 proxy.py  (env overrides below)
 """
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -78,6 +79,28 @@ except OSError:
 
 STABLE_SID = "proxy-stable"
 CLIENT_HEADERS = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+
+# A gateway session also dies when one of its long-lived child containers dies:
+# the gateway does not respawn a child inside a live session, so every later
+# call answers with the Go SDK's `client is closing: EOF` / `connection closed`
+# and a client that caches the session id is stuck forever. These are the words
+# of that condition; deleting and re-initializing the session is the cure.
+DEAD_SESSION_RE = re.compile(
+    r"(client is closing|server is closing|connection closed|"
+    r"session is closed|broken pipe|unexpected EOF|\bEOF\b)", re.I)
+# Tools safe to run twice after a heal (the first attempt never reached a
+# child's answer). Everything else gets "call again" instead of a duplicate.
+HEAL_RETRY_TOOLS = {
+    name.strip() for name in os.environ.get(
+        "MCP_PROXY_HEAL_RETRY_TOOLS",
+        "web_search,web_search_status,web_url_read,search_and_read,searxng_web_search,"
+        "find_tool,tools_search,chroma_query_documents,chroma_list_collections,"
+        "chroma_get_documents,read_image,browser_snapshot,browser_navigate,"
+        "browser_find,navigate_page,take_screenshot,list_console_messages,"
+        "list_network_requests,lighthouse_audit",
+    ).split(",") if name.strip()
+}
+HEAL_MIN_GAP = float(os.environ.get("MCP_PROXY_HEAL_MIN_GAP", "30"))
 
 _lock = threading.Lock()
 _up_sid = None          # upstream Mcp-Session-Id
@@ -156,6 +179,52 @@ def _ensure_session(force=False):
             if sid is None:
                 return None
         return _up_sid
+
+
+_heal_lock = threading.Lock()
+_last_heal = 0.0
+
+
+def _payload(data):
+    """The JSON-RPC object inside a gateway reply (SSE-framed or plain)."""
+    try:
+        text = data.decode("utf-8", "replace").strip()
+    except Exception:
+        return None
+    if text.startswith("event:") or "\ndata:" in text:
+        for line in text.splitlines():
+            if line.startswith("data:"):
+                text = line[len("data:"):].strip()
+                break
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def _child_died(data):
+    """The session-death message carried by the reply, or None.
+
+    Only a JSON-RPC *error* counts: a tool that legitimately returns the words
+    "connection closed" in its output must not trigger a heal.
+    """
+    obj = _payload(data)
+    if not isinstance(obj, dict) or "error" not in obj:
+        return None
+    err = obj["error"]
+    message = str(err.get("message") if isinstance(err, dict) else err)
+    return message if DEAD_SESSION_RE.search(message) else None
+
+
+def _heal_allowed():
+    """Rate limit: one heal per window, whatever the trigger."""
+    global _last_heal
+    with _heal_lock:
+        now = time.monotonic()
+        if now - _last_heal < HEAL_MIN_GAP:
+            return False
+        _last_heal = now
+        return True
 
 
 def _touch():
@@ -248,20 +317,45 @@ class Handler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
-    def _forward_with_heal(self, body):
-        """POST body upstream over our session; heal + retry once on 404."""
+    def _forward_with_heal(self, body, msg=None):
+        """POST body upstream over our session; heal + retry once.
+
+        Two heal triggers: a 404 "session not found" (the gateway evicted the
+        session) and a *dead child* (a long-lived server crashed; the gateway
+        keeps believing in it and fails every later call with EOF). The second
+        one is retried only for read-only tools; for the others the session is
+        healed anyway, so the next call works, but the answer says to retry.
+        """
+        msg = msg or {}
+        method = msg.get("method") or ""
+        tool = ((msg.get("params") or {}).get("name") or "") if method == "tools/call" else ""
         for attempt in (1, 2):
             sid = _ensure_session(force=(attempt == 2))
             if sid is None:
                 return 502, {"Content-Type": "application/json"}, json.dumps(
-                    {"jsonrpc": "2.0", "id": None,
+                    {"jsonrpc": "2.0", "id": msg.get("id"),
                      "error": {"code": -32603, "message": "proxy could not (re-)initialize upstream session"}}).encode()
             status, hdrs, data, _ = _upstream({**CLIENT_HEADERS, "Mcp-Session-Id": sid}, body)
             if status == 404 and b"session not found" in data.lower():
                 continue  # healed; retry
+            dead = _child_died(data) if attempt == 1 else None
+            if dead and _heal_allowed():
+                sys.stderr.write("[session-proxy] child died on %r: healing (%s)\n"
+                                 % (tool or method, dead))
+                sys.stderr.flush()
+                if not tool or tool in HEAL_RETRY_TOOLS:
+                    continue  # attempt 2 re-initializes the session
+                # Not idempotent: heal now (so the next call works), answer now.
+                if _ensure_session(force=True):
+                    return 200, {"Content-Type": "application/json"}, json.dumps(
+                        {"jsonrpc": "2.0", "id": msg.get("id"),
+                         "error": {"code": -32603,
+                                   "message": "upstream session died while running %r (%s); "
+                                              "the session has been restarted, call the tool again"
+                                              % (tool, dead)}}).encode()
             return status, hdrs, data
         return 502, {"Content-Type": "application/json"}, json.dumps(
-            {"jsonrpc": "2.0", "id": None,
+            {"jsonrpc": "2.0", "id": msg.get("id"),
              "error": {"code": -32603, "message": "proxy upstream session failed after heal"}}).encode()
 
     def do_POST(self):
@@ -298,7 +392,7 @@ class Handler(BaseHTTPRequestHandler):
 
         _begin_request()
         try:
-            status, hdrs, data = self._forward_with_heal(raw)
+            status, hdrs, data = self._forward_with_heal(raw, msg)
         finally:
             _end_request()
         # notifications have no id -> gateway replies 202/empty; relay as-is

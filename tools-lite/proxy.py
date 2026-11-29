@@ -393,7 +393,41 @@ def log(msg):
 
 
 class RpcError(Exception):
-    pass
+    """A tool/upstream failure. `session_dead` marks the one class of error that
+    a fresh upstream session can fix: the gateway lost the child server."""
+
+    def __init__(self, message, session_dead=False):
+        Exception.__init__(self, message)
+        self.session_dead = session_dead
+
+
+# The gateway keeps one child container per long-lived server and per MCP
+# session, and it does NOT respawn a child that exited: from that moment every
+# call on that session fails with the Go SDK's own words. Measured on this
+# stack, `websearch` died of a V8 heap abort and hours of `web_search` then
+# answered `client is closing: EOF`. These strings are that condition, and it is
+# cured by deleting the session and initializing a new one.
+DEAD_SESSION_RE = re.compile(
+    r"(client is closing|server is closing|connection closed|"
+    r"session is closed|broken pipe|unexpected EOF|\bEOF\b)", re.I)
+
+# Tools it is safe to run a second time after a heal: the first attempt died
+# before the child could answer, and re-running a read cannot duplicate a side
+# effect. Anything else (send_message, terminal_run, klaket submit, ...) gets a
+# "call again" error instead of a silent duplicate.
+HEAL_RETRY_TOOLS = {
+    name.strip() for name in os.environ.get(
+        "MCP_LITE_HEAL_RETRY_TOOLS",
+        "web_search,web_search_status,web_url_read,search_and_read,searxng_web_search,"
+        "find_tool,tools_search,chroma_query_documents,chroma_list_collections,"
+        "chroma_get_documents,read_image,browser_snapshot,browser_navigate,"
+        "browser_find,navigate_page,take_screenshot,list_console_messages,"
+        "list_network_requests,lighthouse_audit",
+    ).split(",") if name.strip()
+}
+# A heal restarts every long-lived child of the session (Chromium included), so
+# it must not become the normal path: at most one per window.
+HEAL_MIN_GAP = float(os.environ.get("MCP_LITE_HEAL_MIN_GAP", "30"))
 
 
 # --------------------------------------------------------------------------
@@ -513,7 +547,8 @@ class Upstream:
             raise RpcError("upstream %s: empty reply (HTTP %s)" % (self.name, status))
         if "error" in obj:
             err = obj["error"]
-            raise RpcError(str(err.get("message") if isinstance(err, dict) else err))
+            message = str(err.get("message") if isinstance(err, dict) else err)
+            raise RpcError(message, session_dead=bool(DEAD_SESSION_RE.search(message)))
         return obj.get("result") or {}
 
     def release(self):
@@ -1627,6 +1662,37 @@ def _text_result(text, is_error=False):
     return {"content": [{"type": "text", "text": text}], "isError": bool(is_error)}
 
 
+_heal_lock = threading.Lock()
+_last_heal = 0.0
+
+
+def _heal_session(up, reason):
+    """Force a new upstream session after a long-lived child died.
+
+    Deleting the session is what makes the gateway stop the children it still
+    believes in and start fresh ones on the next call. Rate-limited: each heal
+    costs a gateway re-init and a restart of every long-lived child, so a
+    flapping server cannot turn the proxy into a restart loop.
+    """
+    global _last_heal
+    with _heal_lock:
+        now = time.monotonic()
+        since = now - _last_heal
+        if since < HEAL_MIN_GAP:
+            log("session heal skipped (%s): last heal %.0fs ago" % (reason, since))
+            return False
+        _last_heal = now
+    log("session heal: %s" % reason)
+    try:
+        up.ensure(force=True)
+    except Exception as e:                      # noqa: BLE001 - never mask the tool error
+        log("session heal failed: %s" % e)
+        return False
+    if not up.ready:
+        log("session heal failed: upstream %s still not ready" % up.name)
+    return up.ready
+
+
 def _run_tool(name, arguments):
     """Execute a real tool on its upstream; return the raw MCP result."""
     tool = CATALOG.by_name.get(name)
@@ -1642,7 +1708,26 @@ def _run_tool(name, arguments):
     up = UP_BY_NAME.get(tool["server"])
     if up is None:
         raise RpcError("upstream %r for %r is not configured" % (tool["server"], name))
-    return up.rpc("tools/call", {"name": name, "arguments": arguments}, timeout=CALL_TIMEOUT)
+    try:
+        return up.rpc("tools/call", {"name": name, "arguments": arguments}, timeout=CALL_TIMEOUT)
+    except RpcError as e:
+        if not getattr(e, "session_dead", False):
+            raise
+        # A dead child is not a tool error: it is the session that died, and a
+        # fresh session fixes it. Without this, every later call on this
+        # session returns EOF until the client happens to reconnect.
+        healed = _heal_session(up, "%s lost its child on %r: %s" % (tool["server"], name, e))
+        if healed and name in HEAL_RETRY_TOOLS:
+            log("retrying %r on the fresh session" % name)
+            return up.rpc("tools/call", {"name": name, "arguments": arguments},
+                          timeout=CALL_TIMEOUT)
+        if healed:
+            raise RpcError(
+                "upstream session died while running %r (%s); the session has been "
+                "restarted, call the tool again" % (name, e))
+        raise RpcError(
+            "upstream session died while running %r (%s); automatic restart already "
+            "attempted recently, retry in a few seconds" % (name, e))
 
 
 def _rows_of(result):

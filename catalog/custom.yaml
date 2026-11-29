@@ -205,9 +205,14 @@ registry:
       process, so it no longer depends on the host Node runtime. Chromium
       itself is baked into the image; the persistent browser profile is
       bind-mounted from /opt so it stays off the (small) root filesystem and
-      survives gateway restarts. `playwright-mcp:latest` is a thin wrapper on
-      mcp/playwright:latest (see playwright/) that clears the stale Chromium
-      SingletonLock a previous container leaves in the profile.
+      survives gateway restarts. `playwright-mcp:latest` is a thin wrapper on a
+      PINNED stable release of Microsoft's own image
+      (mcr.microsoft.com/playwright/mcp:vX.Y.Z, see playwright/VERSION) that
+      clears the stale Chromium SingletonLock a previous container leaves in the
+      profile; mcp-image-checker moves the pin to the newest stable release and
+      smoke-tests it before tagging `latest`. Note: every stable @playwright/mcp
+      release depends on a playwright *next* snapshot upstream, so that part is
+      not something this stack chooses.
 
     # Playwright-MCP limita l'accesso al filesystem a due "allowed roots":
     # l'output dir e la cwd (workspace root, /home/node). Senza override

@@ -33,7 +33,7 @@ A self-hosted, Docker Compose-based stack that runs the [Docker MCP Gateway](htt
 | Service | Image | Purpose |
 |---|---|---|
 | `mcp-gateway` | `docker/mcp-gateway:latest` | Central MCP gateway (streamable-HTTP on port 8811, exposed as `127.0.0.1:8813`) |
-| `mcp-session-proxy` | `python:3.12-alpine` | Reverse proxy that heals MCP sessions: owns one upstream session, hands clients a **stable session id**, transparently re-initializes on upstream 404 (`session not found`), and after 15 min without traffic releases the upstream session so the gateway stops the idle `longLived` child containers (browsers included) — they cold-start again on the next call |
+| `mcp-session-proxy` | `python:3.12-alpine` | Reverse proxy that heals MCP sessions: owns one upstream session, hands clients a **stable session id**, transparently re-initializes on upstream 404 (`session not found`) **and on a dead long-lived child** (`client is closing: EOF`), and after 15 min without traffic releases the upstream session so the gateway stops the idle `longLived` child containers (browsers included) — they cold-start again on the next call |
 | `mcp-tools-lite` | `python:3.12-alpine` | Fronts the whole gateway catalogue with two constant meta-tools — `tools_search` (semantic, over the stack's `embedding-model`, with a **capability map** of what is behind the proxy in its description) and `tool_call` — so a model on a small CPU node does not have to prefill tens of thousands of tokens of tool schemas. Catalogue derived from the upstreams, self-refreshing, see [Tools-lite](#tools-lite-a-constant-tiny-tool-surface) |
 | `searxng` | `searxng/searxng:latest` | Metasearch engine restricted to keyless engines (`searxng/settings.yml`): the always-up fallback behind the `websearch` MCP |
 | `valkey` | `valkey/valkey:9-alpine` | Limiter/botdetection backend for SearXNG (disabled); search results are cached in SQLite on the `searxng-cache` volume |
@@ -55,6 +55,37 @@ tool call re-initializes and starts only the container it needs. See
 [`session-proxy/README.md`](session-proxy/README.md#idle-release-why-ram-is-not-pinned).
 While a server is idle its tool list still comes from the catalog, so clients
 see all servers at all times.
+
+### Dead-child heal (`client is closing: EOF`)
+
+The gateway spawns one `docker run --rm` child per `longLived` server and binds
+it to the MCP session. If that child exits, the gateway does **not** respawn it
+inside the same session: every later `tools/call` on that session comes back
+with the Go SDK's `connection closed: calling "tools/call": client is closing:
+EOF`, forever, until the session is re-initialized. Measured here: `websearch`
+died of a V8 heap abort (the old 256 MB cap) 64 min into a session and hours of
+`web_search` were lost while the other servers kept working — the failure looks
+like a broken client, and no amount of retrying fixes it.
+
+Both proxies therefore treat that message as *session death*, not as a tool
+error: on seeing it they DELETE the upstream session and initialize a new one
+(the gateway then starts fresh children), then retry the call **once** if the
+tool is read-only (`HEAL_RETRY_TOOLS`: `web_search`, `web_url_read`,
+`search_and_read`, `chroma_*`, `browser_navigate`, ...). Non-idempotent tools
+(`send_message`, `terminal_run`, ...) are never re-run: they get an error that
+says the session was restarted and the call can be repeated. One heal per
+`HEAL_MIN_GAP` seconds (30) keeps a flapping server from turning the proxy into
+a restart loop. The heal costs a gateway re-init plus a restart of the
+session's long-lived children (a few seconds).
+
+The root cause is fixed in `websearch/` as well, so the crash should not happen:
+the heap cap is 768 MB (was 256 MB, container limit 2 GB, measured peak 380 MB),
+the browser is recycled on a query/age/heap budget (`BROWSER_RECYCLE_QUERIES`
+25, `BROWSER_MAX_AGE_S` 1800, `BROWSER_HEAP_MAX_MB` 400 — the page/context used
+to live for the whole day and the heap grew to the cap), upstream JSON bodies
+are read with a byte cap (`MAX_JSON_BYTES`, 8 MB) instead of being parsed
+blind, and `web_search_status` now reports `browser.heapUsedMb`, `rssMb`,
+`launches`, `recycled` and `lastRecycleReason`.
 
 ### Tools-lite: a constant, tiny tool surface
 
@@ -233,6 +264,8 @@ them.
 | `MCP_LITE_CACHE` | `/cache/index.json` | index cache (survives restarts) |
 | `MCP_LITE_IDLE_TTL` | `900` | release upstream sessions after this many idle seconds |
 | `MCP_LITE_CALL_TIMEOUT` | `900` | budget of one real tool call |
+| `MCP_LITE_HEAL_RETRY_TOOLS` | read-only set | tools re-run once after a dead-child heal; anything else is never duplicated |
+| `MCP_LITE_HEAL_MIN_GAP` | `30` | seconds between two session heals (a heal restarts every long-lived child) |
 | `MCP_LITE_FLAT_TOOLS` | none | the everyday tools advertised flat, next to the meta-tools (`search_and_read` is the proxy's own) |
 | `MCP_LITE_META_TOOLS` | `1` | `0` drops the two meta-tools: a surface of flat tools only |
 | `MCP_LITE_FLAT_MAX_RESULTS` / `MCP_LITE_FLAT_SNIPPET` | `4` / `300` | shape of a `web_search`/`search_and_read` answer (this deployment: `5` / `500`) |
@@ -275,12 +308,14 @@ Defined in [`catalog/custom.yaml`](catalog/custom.yaml) as a custom catalog (`lo
 | [`model-council/`](model-council/) | `model-council-mcp:latest` | Thin wrapper: installs the `model-council-mcp` PyPI package |
 | [`telegram-notify/`](telegram-notify/) | `telegram-notify-mcp:latest` | Thin wrapper on `node:22-alpine`: installs the `telegram-notifier-mcp` npm package (pinned) |
 | [`local-image-reader/`](local-image-reader/) | `local-image-reader-mcp:latest` | Thin wrapper on `python:3.12-slim`: installs the `mcp-local-image-reader` PyPI package (pinned, `mcp<2`) |
-| [`playwright/`](playwright/) | `playwright-mcp:latest` | Thin wrapper on `mcp/playwright:latest`: clears the stale Chromium `SingletonLock` before exec |
-| [`websearch/`](websearch/) | `websearch-mcp:latest` | Primary search: `mcp/playwright:latest` plus hand-written stdio JSON-RPC (`server.cjs`, `search.cjs`, `browser.cjs`) — no npm install, no SDK |
+| [`playwright/`](playwright/) | `playwright-mcp:latest` | Thin wrapper on a **pinned stable** `mcr.microsoft.com/playwright/mcp:vX.Y.Z` (version in `playwright/VERSION`, auto-tracked by `mcp-image-checker`): clears the stale Chromium `SingletonLock` before exec |
+| [`websearch/`](websearch/) | `websearch-mcp:latest` | Primary search: `playwright-mcp:latest` (so one Chromium, one playwright version) plus hand-written stdio JSON-RPC (`server.cjs`, `search.cjs`, `browser.cjs`) — no npm install, no SDK |
 | [`chrome-devtools/`](chrome-devtools/) | `chrome-devtools-mcp:latest` | Node 22 image with Chrome for Testing + the `chrome-devtools-mcp` npm package (both resolved fresh at build time) |
 | [`klaket/`](klaket/) | `klaket-api:latest`, `klaket-worker:latest`, `klaket-mcp:latest` | Three images from the pinned upstream tag `v0.7.1` ([huseyinstif/klaket](https://github.com/huseyinstif/klaket)): Go API, Python worker, stdio MCP server |
 
-All of them are built automatically by the `mcp-image-checker` sidecar when missing (or run manually, e.g. `docker build -t local-image-reader-mcp:latest ./local-image-reader` — Klaket: `docker build -f klaket/worker.Dockerfile -t klaket-worker:latest ./klaket`). The base images they need (`node:22-alpine`, `node:22-bookworm-slim`, `golang:1.23-alpine`, `python:3.12-slim`, `alpine:3.20`, `mcp/playwright:latest`) are on the sidecar's pull list and, like these images, are in `PROTECTED_IMAGES` of `/usr/local/bin/manage-docker` so the monthly cleanup never deletes an image a build depends on.
+All of them are built automatically by the `mcp-image-checker` sidecar when missing (or run manually, e.g. `docker build -t local-image-reader-mcp:latest ./local-image-reader` — Klaket: `docker build -f klaket/worker.Dockerfile -t klaket-worker:latest ./klaket`; playwright must be built with the pin: `docker build --build-arg PW_MCP_VERSION="$(cat playwright/VERSION)" -t playwright-mcp:latest ./playwright`). The base images they need (`node:22-alpine`, `node:22-bookworm-slim`, `golang:1.23-alpine`, `python:3.12-slim`, `alpine:3.20`, and `mcr.microsoft.com/playwright/mcp:vX.Y.Z` from `playwright/VERSION`) are on the sidecar's pull list and, like these images, are in `PROTECTED_IMAGES` of `/usr/local/bin/manage-docker` so the monthly cleanup never deletes an image a build depends on.
+
+`mcp-image-checker` also owns the **Playwright MCP stable tracking**: every cycle it reads `https://mcr.microsoft.com/v2/playwright/mcp/tags/list`, keeps the highest `vX.Y.Z` (no `-canary`/`-amd64`), and if that is newer than `playwright/VERSION` it pulls the base, builds a `playwright-mcp:candidate`, runs `docker run --rm --entrypoint node playwright-mcp:candidate /app/smoke.js` against it (MCP handshake + a real `browser_navigate` on Chromium), and only then tags it `latest` (old one kept as `:previous`) and rebuilds `websearch-mcp` on the new base (smoke-tested the same way, `web_search_status` only, no network). Both `smoke.js` files are **baked into their images** (`/app/smoke.js`, `/app/websearch/smoke.js`): a `-v` source would be resolved by the host daemon, and the checker's own `/opt/...` paths do not exist there. The pin file is written last and `chown`ed to uid 1000; `PW_TRACK=0` freezes the version, `PW_DRY_RUN=1` only prints, `PW_MIN_FREE_MB` (12288) refuses the upgrade when the host root filesystem is tight. Rollback: `docker tag playwright-mcp:previous playwright-mcp:latest` + a `websearch-mcp` rebuild. Nothing is restarted — a running gateway child pins the image id it started from, so the new image lands on the next session.
 
 ## Configuration
 
@@ -348,7 +383,7 @@ Rule knobs (defaults: the `gpt4free` rule owns `^(?:gpt4free|g4f)/auto$`, the `o
 ### Web Search (`websearch`)
 
 Primary search path, in [`websearch/`](websearch/), built locally as
-`websearch-mcp:latest` (`mcp/playwright` as the base, so there is no npm install
+`websearch-mcp:latest` (on our own `playwright-mcp:latest`, so there is no npm install
 and no build step: `server.cjs` speaks newline-delimited JSON-RPC over stdio by
 hand).
 
@@ -457,11 +492,13 @@ curl -s -X POST http://localhost:8811/mcp \
 
 ### Playwright
 
-`playwright` is Microsoft's [Playwright MCP](https://github.com/microsoft/playwright-mcp) run as a gateway-managed container instead of the host `npx @playwright/mcp` process AiderDesk used to spawn. It drives headless Chromium — `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_take_screenshot`, `browser_evaluate`, `browser_network_requests` and the rest (23 tools). The catalog entry is `image: playwright-mcp:latest` with `longLived: true`, so the gateway keeps one long-lived child and every client session reuses that same browser. Chromium stays inside the container, so there is still no host Node/npx dependency: the gateway starts it with `--init` (which reaps the Chromium process tree) and caps it at `--cpus 1 --memory 2Gb`, and the image is ~1.7 GB — hence its place on the `mcp-image-checker` pull list and in `PROTECTED_IMAGES` of `/usr/local/bin/manage-docker`.
+`playwright` is Microsoft's [Playwright MCP](https://github.com/microsoft/playwright-mcp) run as a gateway-managed container instead of the host `npx @playwright/mcp` process AiderDesk used to spawn. It drives headless Chromium — `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_take_screenshot`, `browser_evaluate`, `browser_network_requests` and the rest (25 tools). The catalog entry is `image: playwright-mcp:latest` with `longLived: true`, so the gateway keeps one long-lived child and every client session reuses that same browser. Chromium stays inside the container, so there is still no host Node/npx dependency: the gateway starts it with `--init` (which reaps the Chromium process tree) and caps it at `--cpus 1 --memory 2Gb`, and the image is ~1.7 GB — hence its place on the `mcp-image-checker` pull list and in `PROTECTED_IMAGES` of `/usr/local/bin/manage-docker`.
 
 **One server, one browser.** Playwright keeps a persistent Chromium profile guarded by `~/.cache/ms-playwright-mcp/*/SingletonLock` (a `<hostname>-<pid>` symlink), and its `isProfileLocked()` only checks `kill(pid, 0)`. Inside a fresh container that check is meaningless: the lock was written by the previous container, but Chromium's PIDs are low and the new PID namespace recycles them, so the pid exists again and startup aborts with `Browser is already in use ... use --isolated`.
 
-**Why a wrapper image.** `playwright-mcp:latest` ([`playwright/`](playwright/)) is `mcp/playwright:latest` plus an entrypoint that deletes `SingletonLock` / `SingletonCookie` / `SingletonSocket` from every `~/.cache/ms-playwright-mcp/*/` and then `exec`s the base image's own `node /app/cli.js --headless --browser chromium --no-sandbox "$@"`. The lock left behind by a dead container is stale by definition, so clearing it is safe; Chromium's own `ProcessSingleton` still guards against a genuinely concurrent second instance on the same profile.
+**Stable base, not an alpha.** The base used to be Docker Hub's `mcp/playwright:latest`, a single frozen tag (`@playwright/mcp` 0.0.76 on a `playwright 1.61.0-alpha-*` snapshot) that nobody ever refreshed. It is now a **versioned stable** release from MCR — `mcr.microsoft.com/playwright/mcp:vX.Y.Z`, the tag that Microsoft publishes per `@playwright/mcp` release — and the version is pinned in [`playwright/VERSION`](playwright/VERSION). Note the upstream caveat: *every* stable `@playwright/mcp` release depends on a `playwright` `next`/alpha snapshot in its `package.json`, so "stable" here means the released MCP server, not a released Playwright library; staying on the pinned stable MCP tag is what keeps that dependency fixed and reviewable.
+
+**Why a wrapper image.** `playwright-mcp:latest` ([`playwright/`](playwright/)) is that pinned `mcr.microsoft.com/playwright/mcp:vX.Y.Z` base plus an entrypoint that deletes `SingletonLock` / `SingletonCookie` / `SingletonSocket` from every `~/.cache/ms-playwright-mcp/*/` and then `exec`s the base image's own `node /app/cli.js --headless --browser chromium --no-sandbox "$@"`. The lock left behind by a dead container is stale by definition, so clearing it is safe; Chromium's own `ProcessSingleton` still guards against a genuinely concurrent second instance on the same profile.
 
 **The browser profile lives on the host, not in the container.** Chromium itself is baked into the image (`PLAYWRIGHT_BROWSERS_PATH=/ms-playwright`), but the persistent profile is not — the server writes it to `$HOME/.cache/ms-playwright-mcp` (`HOME=/home/node`, uid 1000), which would otherwise end up in the container's writable layer, i.e. inside `/var/lib/docker` on the host's **root** filesystem. On this host `/` is the small filesystem (117 GB, ~23 GB free, 56 GB already in `/var/lib/docker`) while `/opt` is the big one (453 GB), so the profile is bind-mounted read-write from `/opt`:
 
@@ -559,7 +596,9 @@ Scope: speaker labels are **anonymous** (`S1`, `S2`, …) and consistent within 
 ├── onionclaw/
 │   └── Dockerfile           # Builds onionclaw-mcp:latest
 ├── playwright/
-│   ├── Dockerfile           # Builds playwright-mcp:latest (wrapper on mcp/playwright)
+│   ├── Dockerfile           # Builds playwright-mcp:latest on pinned mcr playwright/mcp:vX.Y.Z
+│   ├── VERSION              # Pinned @playwright/mcp stable release (source of truth)
+│   ├── smoke.js             # Baked in as /app/smoke.js: handshake + browser_navigate
 │   └── entrypoint.sh        # Clears the stale Chromium SingletonLock
 ├── chrome-devtools/
 │   ├── Dockerfile           # Builds chrome-devtools-mcp:latest (Chrome for Testing + npm package)
@@ -570,8 +609,9 @@ Scope: speaker labels are **anonymous** (`S1`, `S2`, …) and consistent within 
 ├── websearch/
 │   ├── server.cjs           # MCP stdio entrypoint (JSON-RPC by hand)
 │   ├── search.cjs           # Lane order, cache, circuit breaker, timeouts
-│   ├── browser.cjs          # Shared Chromium + DuckDuckGo/Bing/Marginalia extractors
-│   └── Dockerfile           # Builds websearch-mcp:latest on mcp/playwright
+│   ├── browser.cjs          # Shared Chromium, recycling + DuckDuckGo/Bing/Marginalia
+│   ├── smoke.js             # Baked in as /app/websearch/smoke.js: handshake + status
+│   └── Dockerfile           # Builds websearch-mcp:latest on playwright-mcp:latest
 ├── websearch-data/          # Query cache + breaker state (git-ignored)
 ├── searxng/
 │   └── settings.yml         # SearXNG settings (keyless engine set = L5)

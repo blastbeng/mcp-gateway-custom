@@ -5,7 +5,7 @@
  * Minimal MCP stdio server (JSON-RPC 2.0, newline-delimited).
  *
  * Hand-rolled on purpose: the only dependency this image needs is the
- * `playwright` package already baked into mcp/playwright, so the server has no
+ * `playwright` package already baked into the playwright-mcp base image, so the
  * build step, no npm install and no SDK version drift. stdout carries protocol
  * frames only; every log goes to stderr.
  */
@@ -17,6 +17,19 @@ const { closeBrowser } = require('./browser.cjs');
 
 const SERVER_INFO = { name: 'websearch', version: '1.0.0' };
 const DEFAULT_PROTOCOL = '2024-11-05';
+
+// This process is a stdio child of the gateway, and the gateway does NOT
+// respawn a long-lived child inside a live session: an uncaught error here
+// costs the client every later web_search of that session (`client is closing:
+// EOF`). Log and keep serving instead of dying. A V8 heap abort cannot be
+// caught at all, which is why the real guards are the heap cap in the
+// Dockerfile and the browser recycling in browser.cjs.
+process.on('uncaughtException', (err) => {
+  console.error('[websearch] uncaught exception', (err && err.stack) || err);
+});
+process.on('unhandledRejection', (err) => {
+  console.error('[websearch] unhandled rejection', (err && err.stack) || err);
+});
 
 const TOOLS = [
   {

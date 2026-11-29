@@ -12,12 +12,25 @@ services:
       - ./telegram-notify:/opt/telegram-notify:ro
       - ./local-image-reader:/opt/local-image-reader:ro
       - ./websearch:/opt/websearch:ro
-      - ./playwright:/opt/playwright:ro
+      # rw because this sidecar owns playwright/VERSION, the single pin of the
+      # @playwright/mcp release the stack runs (see the "Playwright MCP" block
+      # in the command below). chown 1000:1000 keeps the repo file writable by
+      # the host user.
+      - ./playwright:/opt/playwright:rw
       - ./chrome-devtools:/opt/chrome-devtools:ro
       - ./torproxy:/opt/torproxy:ro
       - ./klaket:/opt/klaket:ro
+      # The free-space gate must read the HOST filesystem: this container's own
+      # overlay is not where the images live.
+      - /:/host:ro
     environment:
       CHECK_INTERVAL: "86400"
+      # Playwright MCP stable tracking (see the block at the end of the loop):
+      # 1 = follow the newest stable @playwright/mcp tag on MCR, 0 = keep the
+      # pinned version. PW_DRY_RUN=1 only prints what it would do.
+      PW_TRACK: "1"
+      PW_DRY_RUN: "0"
+      PW_MIN_FREE_MB: "12288"
     command:
       - sh
       - -c
@@ -29,7 +42,7 @@ services:
             isokoliuk/mcp-searxng:latest \
             mcp/fetch:latest \
             mcp/chroma:latest \
-            mcp/playwright:latest \
+            mcr.microsoft.com/playwright/mcp:v$$(tr -d '[:space:]' < /opt/playwright/VERSION) \
             node:22-alpine \
             golang:1.23-alpine \
             python:3.12-slim \
@@ -91,16 +104,19 @@ services:
               || echo "ERROR building telegram-notify-mcp:latest"
           fi
 
-          echo "--- Playwright MCP (stale-lock wrapper on mcp/playwright) ---"
+          echo "--- Playwright MCP (stale-lock wrapper on a pinned stable MCR release) ---"
+
+          PW_PIN=$$(tr -d '[:space:]' < /opt/playwright/VERSION 2>/dev/null)
 
           if docker image inspect playwright-mcp:latest >/dev/null 2>&1; then
-            echo "OK: playwright-mcp:latest"
+            echo "OK: playwright-mcp:latest (v$${PW_PIN:-unknown})"
           else
             echo "MISSING: playwright-mcp:latest"
-            echo "Building playwright-mcp:latest..."
+            echo "Building playwright-mcp:latest (v$${PW_PIN:-unknown})..."
 
             docker build \
               --pull \
+              --build-arg PW_MCP_VERSION="$${PW_PIN:-0.0.86}" \
               -t playwright-mcp:latest \
               /opt/playwright \
               || echo "ERROR building playwright-mcp:latest"
@@ -144,11 +160,91 @@ services:
             echo "MISSING: websearch-mcp:latest"
             echo "Building websearch-mcp:latest..."
 
+            # No --pull: the base is our local playwright-mcp:latest.
             docker build \
-              --pull \
               -t websearch-mcp:latest \
               /opt/websearch \
               || echo "ERROR building websearch-mcp:latest"
+          fi
+
+          # Stable tracking for Playwright MCP. `mcp/playwright:latest` on Docker
+          # Hub is a single frozen tag; Microsoft publishes one versioned image
+          # per @playwright/mcp release on MCR instead. This block keeps
+          # playwright/VERSION on the newest STABLE vX.Y.Z, builds a candidate,
+          # smoke-tests it (handshake + real Chromium navigation, see
+          # playwright/smoke.js), and only then moves `latest` — with `previous`
+          # kept for a one-command rollback. Nothing is restarted: a running
+          # gateway child pins the image id it started from, so the upgrade
+          # lands on the next session.
+          echo "--- Playwright MCP: stable release tracking ---"
+
+          PW_PIN=$$(tr -d '[:space:]' < /opt/playwright/VERSION 2>/dev/null)
+          PW_LATEST=""
+
+          if [ "$${PW_TRACK:-1}" = "1" ]; then
+            PW_LATEST=$$(wget -qO- -T 20 https://mcr.microsoft.com/v2/playwright/mcp/tags/list 2>/dev/null \
+              | tr ',' '\n' \
+              | grep -oE '"v[0-9]+\.[0-9]+\.[0-9]+"' \
+              | tr -d '"v' \
+              | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+          fi
+
+          echo "pinned: $${PW_PIN:-none} | newest stable: $${PW_LATEST:-unknown}"
+
+          if [ -z "$$PW_LATEST" ]; then
+            echo "SKIP: MCR tag list unavailable (offline?); keeping $${PW_PIN:-none}"
+          elif [ "$$PW_LATEST" = "$$PW_PIN" ]; then
+            echo "OK: playwright-mcp is on the newest stable release ($$PW_PIN)"
+          elif [ "$${PW_DRY_RUN:-0}" = "1" ]; then
+            echo "DRY-RUN: would upgrade $$PW_PIN -> $$PW_LATEST"
+          else
+            PW_FREE_MB=$$(df -Pm /host | tail -1 | awk '{print $$4}')
+            if [ "$${PW_FREE_MB:-0}" -lt "$${PW_MIN_FREE_MB:-12288}" ]; then
+              echo "SKIP: $${PW_FREE_MB}MB free (< $${PW_MIN_FREE_MB:-12288}MB needed); keeping $$PW_PIN"
+            else
+              echo "Upgrading playwright-mcp: $${PW_PIN:-none} -> $$PW_LATEST"
+
+              if docker pull "mcr.microsoft.com/playwright/mcp:v$$PW_LATEST" \
+                 && docker build --pull \
+                      --build-arg PW_MCP_VERSION="$$PW_LATEST" \
+                      -t playwright-mcp:candidate /opt/playwright \
+                 && docker run --rm \
+                      --entrypoint node \
+                      -e PLAYWRIGHT_MCP_OUTPUT_DIR=/tmp \
+                      playwright-mcp:candidate /app/smoke.js ; then
+                docker tag playwright-mcp:latest playwright-mcp:previous 2>/dev/null || true
+                docker tag playwright-mcp:candidate playwright-mcp:latest
+
+                # websearch builds FROM playwright-mcp:latest: rebuild it on the
+                # new base, but never lose the working one if the build fails.
+                # No --pull here: the base is the local playwright-mcp:latest
+                # just tagged, and --pull would try to fetch it from a registry.
+                if docker build -t websearch-mcp:candidate /opt/websearch \
+                   && docker run --rm \
+                        --entrypoint node \
+                        websearch-mcp:candidate /app/websearch/smoke.js ; then
+                  docker tag websearch-mcp:latest websearch-mcp:previous 2>/dev/null || true
+                  docker tag websearch-mcp:candidate websearch-mcp:latest
+                else
+                  echo "WARN: websearch-mcp not rebuilt; it keeps its current base"
+                fi
+
+                # The pin is written only after the new image is live, and owned
+                # by the host user so the repo stays editable.
+                printf '%s\n' "$$PW_LATEST" > /opt/playwright/VERSION
+                chown 1000:1000 /opt/playwright/VERSION 2>/dev/null || true
+
+                # Rollback = `docker tag playwright-mcp:previous playwright-mcp:latest`
+                # (plus a websearch-mcp rebuild), so `previous` is kept.
+                docker rmi "mcr.microsoft.com/playwright/mcp:v$$PW_PIN" >/dev/null 2>&1 || true
+                docker rmi playwright-mcp:candidate websearch-mcp:candidate >/dev/null 2>&1 || true
+
+                echo "DONE: playwright-mcp v$$PW_LATEST (v$$PW_PIN kept as playwright-mcp:previous)"
+              else
+                echo "ERROR: candidate v$$PW_LATEST failed; keeping v$$PW_PIN as :latest"
+                docker rmi playwright-mcp:candidate >/dev/null 2>&1 || true
+              fi
+            fi
           fi
 
           echo "--- Klaket (offline audio/video) ---"

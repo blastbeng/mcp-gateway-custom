@@ -24,7 +24,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { duckduckgoSearch, bingSearch, marginaliaSearch } = require('./browser.cjs');
+const { duckduckgoSearch, bingSearch, marginaliaSearch, browserStats } = require('./browser.cjs');
 
 const DEBUG = () => process.env.WEBSEARCH_DEBUG === '1';
 
@@ -51,6 +51,10 @@ const BREAKER_THRESHOLD = envInt('BREAKER_THRESHOLD', 3);
 const BREAKER_COOLDOWN_S = envInt('BREAKER_COOLDOWN_S', 600);
 const DEFAULT_COUNT = envInt('DEFAULT_COUNT', 8);
 const MAX_COUNT = envInt('MAX_COUNT', 20);
+// An upstream that answers with a monster body (an error page served as JSON, a
+// runaway engine) must not be parsed at all: JSON.parse is where the process
+// died once, and a dead child is unrecoverable for the whole gateway session.
+const MAX_JSON_BYTES = envInt('MAX_JSON_BYTES', 8 * 1024 * 1024);
 
 const CACHE_DIR = process.env.CACHE_DIR || '/tmp/websearch/cache';
 const STATE_DIR = process.env.STATE_DIR || '/tmp/websearch/state';
@@ -291,6 +295,33 @@ function sanitizeFreshness(raw) {
 
 const HTML_ACCEPT = 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8';
 
+/** Read a web stream as UTF-8 text, refusing to buffer more than `limit` bytes. */
+async function readCapped(response, limit) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > limit) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`reply too large (> ${limit} bytes)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch (err) {
+      /* already released */
+    }
+  }
+  return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk))).toString('utf8');
+}
+
 async function fetchJson(url, timeoutMs) {
   const response = await fetch(url, {
     signal: AbortSignal.timeout(timeoutMs),
@@ -301,8 +332,27 @@ async function fetchJson(url, timeoutMs) {
       'accept-language': 'en-US,en;q=0.9',
     },
   });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return response.json();
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`HTTP ${response.status}`);
+  }
+  const declared = Number(response.headers.get('content-length') || 0);
+  if (declared > MAX_JSON_BYTES) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`reply too large (${declared} bytes announced)`);
+  }
+  const text = await readCapped(response, MAX_JSON_BYTES);
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    let host = 'upstream';
+    try {
+      host = new URL(String(url)).host;
+    } catch (ignored) {
+      /* keep the default */
+    }
+    throw new Error(`invalid JSON from ${host}: ${err.message}`);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -607,9 +657,14 @@ function status() {
     lanes: LANES,
     laneTimeoutMs: LANE_TIMEOUT_MS,
     totalTimeoutMs: TOTAL_TIMEOUT_MS,
+    maxJsonBytes: MAX_JSON_BYTES,
     breakers: breakerState(),
     lastRuns,
     cache: cacheStats(),
+    // The reason this server once died mid-call: heap growth over a long-lived
+    // browser. Both numbers are visible here so the next occurrence is
+    // diagnosable from a tool call instead of from a gateway log.
+    browser: browserStats(),
   };
 }
 

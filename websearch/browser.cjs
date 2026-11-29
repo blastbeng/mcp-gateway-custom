@@ -3,8 +3,9 @@
 /**
  * Headless Chromium worker for the local websearch MCP server.
  *
- * One browser, one context, one page, reused across queries: a Pi 5 cannot
- * afford a Chromium per request, and serialising the work keeps peak RSS flat.
+ * One browser, one context, one page, reused across queries (a Pi 5 cannot
+ * afford a Chromium per request) and recycled on a query/age/heap budget: see
+ * RECYCLE_QUERIES below, which is what actually keeps peak RSS flat over a day.
  * Images, fonts, media and stylesheets are aborted -- they cost CPU/RAM and
  * never contribute to an extracted result list.
  *
@@ -56,6 +57,26 @@ const BING_WAIT_MS = envInt('BING_WAIT_MS', 12000);
 const MARGINALIA_WAIT_MS = envInt('MARGINALIA_WAIT_MS', 12000);
 const DDG_WAIT_MS = envInt('DDG_WAIT_MS', 12000);
 
+// Recycling: a page/context kept alive for hours accumulates memory. Measured
+// on this stack, the Node heap went from ~60 MB to the 256 MB cap in 64 min of
+// queries and V8 aborted the process in the middle of a `web_search`; the
+// gateway does not respawn a dead long-running child inside a live session, so
+// every later call answered `client is closing: EOF`. A fresh browser keeps RSS
+// flat; the price is one Chromium launch (~1-3 s) every N queries or half an
+// hour, and immediately when the heap crosses the threshold.
+const RECYCLE_QUERIES = envInt('BROWSER_RECYCLE_QUERIES', 25);
+const MAX_AGE_MS = envInt('BROWSER_MAX_AGE_S', 1800) * 1000;
+const HEAP_MAX_MB = envInt('BROWSER_HEAP_MAX_MB', 400);
+
+const stats = {
+  launches: 0,
+  queries: 0,
+  recycled: 0,
+  lastLaunchAt: 0,
+  lastRecycleAt: 0,
+  lastRecycleReason: null,
+};
+
 let browserPromise = null;
 let contextPromise = null;
 let pagePromise = null;
@@ -67,13 +88,15 @@ function log(...args) {
 
 async function launchBrowser() {
   // Playwright >=1.49 defaults headless to the `headless_shell` build, which
-  // mcp/playwright does not ship (it bakes the full chromium-XXXX tree only).
+  // the playwright-mcp base does not ship (it bakes chromium-XXXX only).
   // `channel: chromium` points at that baked build instead of phoning home.
   const options = { headless: HEADLESS, args: LAUNCH_ARGS };
   if (process.env.CHROMIUM_EXECUTABLE) options.executablePath = process.env.CHROMIUM_EXECUTABLE;
   else options.channel = 'chromium';
 
   const browser = await chromium.launch(options);
+  stats.launches += 1;
+  stats.lastLaunchAt = Date.now();
   browser.on('disconnected', () => {
     log('browser disconnected');
     browserPromise = null;
@@ -156,12 +179,43 @@ async function resetPage() {
 }
 
 /**
+ * Why a recycle is due right now, or null. Called inside the page queue, so no
+ * lane can be using the browser we are about to close.
+ */
+function recycleReason() {
+  if (!browserPromise) return null;
+  const heapMb = process.memoryUsage().heapUsed / 1048576;
+  if (heapMb >= HEAP_MAX_MB) return `heap ${Math.round(heapMb)}MB >= ${HEAP_MAX_MB}MB`;
+  if (stats.queries >= RECYCLE_QUERIES) return `${stats.queries} queries`;
+  if (stats.lastLaunchAt && Date.now() - stats.lastLaunchAt >= MAX_AGE_MS) {
+    return `age ${Math.round((Date.now() - stats.lastLaunchAt) / 1000)}s`;
+  }
+  return null;
+}
+
+async function recycleBrowser(reason) {
+  log('browser recycle:', reason);
+  stats.recycled += 1;
+  stats.queries = 0;
+  stats.lastRecycleAt = Date.now();
+  stats.lastRecycleReason = reason;
+  await closeBrowser();
+}
+
+/**
  * Serialise every page interaction. Chromium is the one expensive resource on
  * this host: one query at a time keeps RSS predictable and avoids two lanes
- * fighting over the same page.
+ * fighting over the same page. The recycle check lives here because this is the
+ * only place that runs exclusively.
  */
 function withPage(fn) {
-  const run = queue.then(() => ensurePage().then(fn));
+  const run = queue.then(async () => {
+    const reason = recycleReason();
+    if (reason) await recycleBrowser(reason);
+    stats.queries += 1;
+    const page = await ensurePage();
+    return fn(page);
+  });
   queue = run.then(
     () => {},
     () => {},
@@ -173,6 +227,21 @@ async function closeBrowser() {
   const browser = await browserPromise?.catch(() => null);
   browserPromise = contextPromise = pagePromise = null;
   if (browser) await browser.close().catch(() => {});
+}
+
+/** Memory and lifecycle counters, surfaced by the `web_search_status` tool. */
+function browserStats() {
+  const mem = process.memoryUsage();
+  return {
+    active: !!browserPromise,
+    ...stats,
+    ageS: stats.lastLaunchAt ? Math.round((Date.now() - stats.lastLaunchAt) / 1000) : null,
+    heapUsedMb: Math.round(mem.heapUsed / 1048576),
+    rssMb: Math.round(mem.rss / 1048576),
+    recycleQueries: RECYCLE_QUERIES,
+    maxAgeS: Math.round(MAX_AGE_MS / 1000),
+    heapMaxMb: HEAP_MAX_MB,
+  };
 }
 
 /** Dismiss the EU cookie banner if Bing decides to show one. */
@@ -484,4 +553,5 @@ module.exports = {
   closeBrowser,
   resetPage,
   withPage,
+  browserStats,
 };
