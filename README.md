@@ -93,7 +93,7 @@ blind, and `web_search_status` now reports `browser.heapUsedMb`, `rssMb`,
 semantic index, because the full surface is unusable from a small model on a
 small machine:
 
-- the gateway exposes **109 tools**; rendered into a chat template that is tens
+- the gateway exposes **116 tools**; rendered into a chat template that is tens
   of thousands of tokens (measured: 46,909 tokens for the 168 tools Open WebUI
   attached, ~107 KB of raw JSON schema);
 - prefill on the CPU-only node is **20–35 tok/s**, so that prompt is ~40 minutes
@@ -105,9 +105,9 @@ small machine:
   constant**.
 
 `tools/list` answers with exactly two tools when no flat tools are configured
-(**1,870 chars, ~467 tokens** on the 109-tool catalogue, capability map included;
-~1,260 chars / ~315 tokens without it) — this deployment advertises eight
-flat tools alongside them, see the next section:
+(a few hundred tokens of schema on the 116-tool catalogue, capability map
+included, less without it) — this deployment advertises eight flat tools
+alongside them, see the next section:
 
 | Tool | What it does |
 |---|---|
@@ -160,18 +160,21 @@ the live catalogue**, says so — in the `tools_search` description and in the
 `initialize` instructions:
 
 ```
-109 tools: browser automation (Playwright + Chrome DevTools) (browser_* / navigate_page, click,
-fill, take_screenshot, console+network, traces, lighthouse_audit) (56) · Tor / dark-web OSINT
+116 tools: browser automation (Playwright + Chrome DevTools) (browser_* / navigate_page, click,
+fill, take_screenshot, console+network, traces, lighthouse_audit) (58) · Tor / dark-web OSINT
 (SICRY) (sicry_*) (15) · semantic long-term memory (chroma_*) (13) · web search + page fetch,
 keyless (web_search, web_url_read, searxng_*) (6) · model council (other LLMs) (ask, ask_all,
 list_council, probe_models, revise*) (6) · Telegram notify (one fixed bot+chat) (send_*,
-get_updates) (6) · media ingest + transcription (klaket_*) (4) · library docs
+get_updates) (6) · math & algebra (SymPy) (math_eval, math_algebra, math_solve, math_matrix,
+math_stats) (5) · media ingest + transcription (klaket_*) (4) · library docs
 (resolve-library-id, query-docs) (2) · image analysis (read_image)
 ```
 
-**611 chars / ~152 tokens** (measured, `map_chars` in `/health`), against
-33k–47k for the whole surface: it costs ~150 tokens per turn and is the only
-part of the surface that is not a fixed string.
+**703 chars / ~176 tokens** (measured, `map_chars` in `/health`), against
+33k–47k for the whole surface: it costs ~175 tokens per turn and is the only
+part of the surface that is not a fixed string. The math domain names its five
+tools explicitly: a bare `math_*` told the model that math exists but not that
+a determinant or a derivative is one search away.
 
 Every rule keeps it true **without a rebuild** — it is derived on each catalogue
 change, exactly like the index:
@@ -225,9 +228,9 @@ needs no edit, no restart and no migration:
 `GET /health` reports the state used to verify all of the above:
 
 ```json
-{"ok":true,"tools":109,"semantic":true,"index_age_s":236,"checked_age_s":285,
- "digest":"33a84b7052ee","servers":["gateway"],
- "map":"109 tools: browser automation (Playwright + Chrome DevTools)…","map_chars":611,
+{"ok":true,"tools":116,"semantic":true,"index_age_s":236,"checked_age_s":285,
+ "digest":"09d76784c8f2","servers":["gateway"],
+ "map":"116 tools: browser automation (Playwright + Chrome DevTools)…","map_chars":703,
  "upstreams":[{"name":"gateway","session":true,"stateless":false,"ready":true}]}
 ```
 
@@ -254,7 +257,7 @@ them.
 | `MCP_LITE_UPSTREAMS` | gateway only | JSON list of `{name,url,token_env}` |
 | `MCP_LITE_EMBED_URL` / `_MODEL` | none / `embedding-model` | OpenAI-compatible embeddings endpoint; empty means lexical only |
 | `MCP_LITE_TOP_K` | `3` | default `k` for `tools_search` |
-| `MCP_LITE_MAP_CHARS` | `760` | budget of the capability map inside the `tools_search` description |
+| `MCP_LITE_MAP_CHARS` | `760` | budget of the capability map inside the `tools_search` description (703 with 116 tools, math included) |
 | `MCP_LITE_DOMAINS` | none | JSON list of `{label,match,show}` domains, matched before the built-in ones (shadows a default, labels an unlabelled server) |
 | `MCP_LITE_MAP_OTHER_NAMES` | `8` | how many unlabelled prefixes/names the map spells out |
 | `MCP_LITE_REFRESH_TTL` | `3600` | catalogue age that triggers a background refresh |
@@ -299,6 +302,7 @@ Defined in [`catalog/custom.yaml`](catalog/custom.yaml) as a custom catalog (`lo
 | `chrome-devtools` | Local | Google Chrome DevTools MCP: live Chrome for Testing automation and debugging — navigate, snapshot, click/fill, screenshots, console/network inspection, script evaluation, performance traces and Lighthouse audits |
 | `local-image-reader` | Local | Reads a local image file and returns it as base64 `ImageContent` for a vision-capable client model (single tool: `read_image`) |
 | `klaket` | Local | **Klaket** — offline audio/video analysis: transcript with word timestamps and speaker labels, language detection, scenes/keyframes, OCR, SRT/VTT, in-video search. Tools: `klaket_ingest`, `klaket_job_status`, `klaket_get_result`, `klaket_find_moment` |
+| `math` | Local | **Math & Algebra (SymPy)** — exact arithmetic, symbolic algebra/calculus, equation systems, linear algebra and statistics, offline. Tools: `math_eval`, `math_algebra`, `math_solve`, `math_matrix`, `math_stats` |
 
 ### Locally built MCP images
 
@@ -312,6 +316,7 @@ Defined in [`catalog/custom.yaml`](catalog/custom.yaml) as a custom catalog (`lo
 | [`websearch/`](websearch/) | `websearch-mcp:latest` | Primary search: `playwright-mcp:latest` (so one Chromium, one playwright version) plus hand-written stdio JSON-RPC (`server.cjs`, `search.cjs`, `browser.cjs`) — no npm install, no SDK |
 | [`chrome-devtools/`](chrome-devtools/) | `chrome-devtools-mcp:latest` | Node 22 image with Chrome for Testing + the `chrome-devtools-mcp` npm package (both resolved fresh at build time) |
 | [`klaket/`](klaket/) | `klaket-api:latest`, `klaket-worker:latest`, `klaket-mcp:latest` | Three images from the pinned upstream tag `v0.7.1` ([huseyinstif/klaket](https://github.com/huseyinstif/klaket)): Go API, Python worker, stdio MCP server |
+| [`math-mcp/`](math-mcp/) | `math-mcp:latest` | SymPy MCP server on `python:3.12-slim` (pinned `mcp==1.30.0`, `sympy==1.13.3`): five stateless tools, restricted expression parser, per-call timeout. `smoke.py` (handshake + every tool + refused hostile inputs) gates the build |
 
 All of them are built automatically by the `mcp-image-checker` sidecar when missing (or run manually, e.g. `docker build -t local-image-reader-mcp:latest ./local-image-reader` — Klaket: `docker build -f klaket/worker.Dockerfile -t klaket-worker:latest ./klaket`; playwright must be built with the pin: `docker build --build-arg PW_MCP_VERSION="$(cat playwright/VERSION)" -t playwright-mcp:latest ./playwright`). The base images they need (`node:22-alpine`, `node:22-bookworm-slim`, `golang:1.23-alpine`, `python:3.12-slim`, `alpine:3.20`, and `mcr.microsoft.com/playwright/mcp:vX.Y.Z` from `playwright/VERSION`) are on the sidecar's pull list and, like these images, are in `PROTECTED_IMAGES` of `/usr/local/bin/manage-docker` so the monthly cleanup never deletes an image a build depends on.
 
@@ -550,6 +555,36 @@ Playwright-MCP restricts its own filesystem access to two **allowed roots**: its
 
 The Dockerfile pins `mcp<2`: the upstream package declares only `mcp>=1.0.0`, so pip would otherwise resolve the 2.x MCP SDK, which dropped the low-level `Server.list_tools()` the server still calls.
 
+### Math & Algebra (SymPy)
+
+`math` is a five-tool local server for exact arithmetic and symbolic algebra, backed by [SymPy](https://www.sympy.org/). No network, no filesystem, no API keys, no state: every call parses its own input, computes and returns text ([`math-mcp/`](math-mcp/)).
+
+| Tool | Operations |
+|---|---|
+| `math_eval(expression)` | exact arithmetic: fractions, powers (`^`), `sqrt`, trig, `log`/`exp`, factorials (`10!` or `factorial(10)`, up to 10000), `pi`/`E`/`I`, percentages (`50%` → `1/2`) — plus a decimal approximation for irrational results |
+| `math_algebra(expression, operation, variable, order, point, lower, upper)` | `simplify`, `expand`, `factor`, `derive`, `integrate` (indefinite or definite via `lower`/`upper`), `limit`, `series` |
+| `math_solve(equations, variables)` | one equation or a system, exact over the complex numbers; variables can be inferred |
+| `math_matrix(operation, a, b)` | `determinant`, `inverse`, `transpose`, `multiply`, `add`, `subtract`, `rank`, `rref`, `eigenvalues`, `solve` (square linear system) |
+| `math_stats(values, operation, q)` | `mean`, `median`, `mode`, `variance`, `stdev` (sample), `min`, `max`, `sum`, `product`, `quantile` |
+
+```jsonc
+// find_tool -> run_tool, exactly as the model does it
+run_tool {"name":"math_solve",  "arguments":{"equations":"x^2 = 4"}}
+// solutions (2): 1. x = -2   2. x = 2
+run_tool {"name":"math_algebra","arguments":{"expression":"sin(x)","operation":"derive"}}
+// derive: cos(x)
+run_tool {"name":"math_matrix", "arguments":{"operation":"determinant","a":[[1,2],[3,4]]}}
+// determinant = -2
+```
+
+These tools are **not** in `MCP_LITE_FLAT_TOOLS` on purpose: the surface stays at eight flat tools plus `find_tool`/`run_tool`, and the math domain rides the capability map (`math_eval, math_algebra, math_solve, math_matrix, math_stats`) so the model knows what to search for. Adding them flat would cost five more schemas on every turn of every conversation.
+
+**Safety.** SymPy's `parse_expr()` is `eval()` underneath, and its default globals expose `__import__`/`open`. The server therefore validates the character set, rejects Python keywords, dunder names and attribute access *before* parsing, and passes a whitelist of SymPy names as `global_dict`; any other identifier becomes a plain `Symbol`, which is what algebra needs. Limits: expression 600 chars, 8 equations/variables, 12×12 matrices, 10k values, factorial argument 10000; per-call budget 8 s (eval) / 20 s (algebra, solve) / 15 s (matrix) / 5 s (stats) via `SIGALRM`, overridable with `MATH_TIMEOUT_*`. A pure computation is safe to retry after a dead-child heal, so the five tools are in `MCP_LITE_HEAL_RETRY_TOOLS`.
+
+Inputs that would otherwise be **silently wrong** are refused instead: `%` only means percentage (`50%`, `120%`), so `7 % 3` is an error rather than `0.21`; `!=` is rejected (`x != 1`) instead of being read as `!` + `=`; `1/0` reports "division by zero" rather than SymPy's `zoo`/`nan`; `1,5` gets a decimal-separator hint. The timeout exception is re-raised through every internal `except Exception`, so a slow call always answers "computation exceeded the …s budget" and is never masked as a parse error.
+
+`smoke.py` is baked into the image and gates the build: it does the MCP handshake, checks `tools/list`, calls every tool with a known answer, and asserts the refusals — `__import__('os').system('id')`, `open('/etc/passwd')`, `x.__class__`, `7 % 3`, `1/0`, `factorial(100000)`, `x != 1`. Run it manually with `docker run --rm --entrypoint python3 math-mcp:latest /app/smoke.py`.
+
 ### Klaket
 
 `klaket` turns audio and video files into LLM-ready data **fully offline**: timestamped transcript with speaker labels, detected language, scenes + keyframes, on-screen text (OCR), SRT/VTT export and in-video search. No cloud, no API keys, no GPU. Source is [huseyinstif/klaket](https://github.com/huseyinstif/klaket), pinned to tag `v0.7.1` in all three Dockerfiles.
@@ -625,6 +660,10 @@ Scope: speaker labels are **anonymous** (`S1`, `S2`, …) and consistent within 
 │   └── Dockerfile           # Builds telegram-notify-mcp:latest
 ├── local-image-reader/
 │   └── Dockerfile           # Builds local-image-reader-mcp:latest
+├── math-mcp/
+│   ├── server.py            # SymPy MCP server: math_eval/algebra/solve/matrix/stats
+│   ├── smoke.py             # Build gate: handshake + every tool + refused hostile input
+│   └── Dockerfile           # Builds math-mcp:latest
 ├── klaket/
 │   ├── api.Dockerfile       # Builds klaket-api:latest (Go, upstream v0.7.1)
 │   ├── worker.Dockerfile    # Builds klaket-worker:latest (ffmpeg + whisper + sherpa-onnx)

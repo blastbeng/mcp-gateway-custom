@@ -20,6 +20,7 @@ services:
       - ./chrome-devtools:/opt/chrome-devtools:ro
       - ./torproxy:/opt/torproxy:ro
       - ./klaket:/opt/klaket:ro
+      - ./math-mcp:/opt/math-mcp:ro
       # The free-space gate must read the HOST filesystem: this container's own
       # overlay is not where the images live.
       - /:/host:ro
@@ -150,6 +151,30 @@ services:
               -t local-image-reader-mcp:latest \
               /opt/local-image-reader \
               || echo "ERROR building local-image-reader-mcp:latest"
+          fi
+
+          echo "--- Math MCP (SymPy: arithmetic, algebra, linear algebra) ---"
+
+          if docker image inspect math-mcp:latest >/dev/null 2>&1; then
+            echo "OK: math-mcp:latest"
+          else
+            echo "MISSING: math-mcp:latest"
+            echo "Building math-mcp:latest..."
+
+            # smoke.py performs the MCP handshake and calls every tool, so a
+            # broken build never becomes `latest` (same contract as the
+            # playwright/websearch candidates).
+            if docker build \
+                 --pull \
+                 -t math-mcp:candidate \
+                 /opt/math-mcp \
+               && docker run --rm --entrypoint python3 \
+                    math-mcp:candidate /app/smoke.py ; then
+              docker tag math-mcp:candidate math-mcp:latest
+              docker rmi math-mcp:candidate >/dev/null 2>&1 || true
+            else
+              echo "ERROR building math-mcp:latest"
+            fi
           fi
 
           echo "--- Web Search MCP (headless Chromium + keyless lanes) ---"
@@ -464,6 +489,7 @@ services:
       - --servers=chrome-devtools
       - --servers=local-image-reader
       - --servers=klaket
+      - --servers=math
       - --verify-signatures=false
       - --secrets=/root/.docker/mcp/.env
 

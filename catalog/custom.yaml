@@ -326,3 +326,20 @@ registry:
         value: "http://klaket-api:8484"
 
     longLived: true
+
+  math:
+    title: Math & Algebra (SymPy)
+    type: server
+    image: math-mcp:latest
+    description: >
+      Exact arithmetic and symbolic algebra with SymPy, no network and no
+      filesystem access. Tools: math_eval (exact calculations with fractions,
+      roots, trigonometry, logs, percentages), math_algebra (simplify, expand,
+      factor, derivative, integral, limit, series), math_solve (equations and
+      systems, exact roots), math_matrix (determinant, inverse, transpose,
+      rank, RREF, eigenvalues, linear systems), math_stats (mean, median, mode,
+      variance, stdev, quantiles). Every expression is parsed by a restricted
+      parser (no eval globals, no attribute access) and bounded by a per-call
+      timeout, so a huge input fails fast instead of pinning a CPU.
+
+    longLived: true

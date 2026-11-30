@@ -427,7 +427,9 @@ HEAL_RETRY_TOOLS = {
         "find_tool,tools_search,chroma_query_documents,chroma_list_collections,"
         "chroma_get_documents,read_image,browser_snapshot,browser_navigate,"
         "browser_find,navigate_page,take_screenshot,list_console_messages,"
-        "list_network_requests,lighthouse_audit",
+        "list_network_requests,lighthouse_audit,"
+        # Pure functions: re-running one cannot duplicate a side effect.
+        "math_eval,math_algebra,math_solve,math_matrix,math_stats",
     ).split(",") if name.strip()
 }
 # A heal restarts every long-lived child of the session (Chromium included), so
@@ -643,6 +645,21 @@ ALIASES = {
             "ask another llm", "consiglio"),
     "resolve-library-id": ("library docs", "documentation", "api reference",
                            "context7", "documentazione"),
+    "math_eval": ("calculate", "calcola", "calcolo", "arithmetic", "aritmetica",
+                  "exact result", "risultato esatto", "percentage", "percentuale",
+                  "square root", "radice quadrata", "power", "potenza", "how much is"),
+    "math_algebra": ("simplify", "semplifica", "expand", "sviluppa", "factor",
+                     "fattorizza", "derivative", "derivata", "integral", "integrale",
+                     "limit", "limite", "taylor", "series", "serie", "symbolic",
+                     "simbolico", "polynomial", "polinomio"),
+    "math_solve": ("solve", "risolvi", "equation", "equazione", "equazioni",
+                   "system", "sistema", "roots", "radici", "unknown", "incognita"),
+    "math_matrix": ("matrix", "matrice", "matrici", "determinant", "determinante",
+                    "inverse", "inversa", "eigenvalues", "autovalori", "rref",
+                    "rank", "rango", "linear algebra", "algebra lineare"),
+    "math_stats": ("statistics", "statistica", "mean", "media", "median", "mediana",
+                   "mode", "moda", "variance", "varianza", "stdev",
+                   "deviazione standard", "quantile", "percentile"),
 }
 ALIAS_WEIGHT = float(os.environ.get("MCP_LITE_ALIAS_WEIGHT", "0.08"))
 # Small lexical top-up: intent words ("news", "telegram") that the embedding
@@ -748,6 +765,17 @@ DEFAULT_DOMAINS = [
                "send_audio", "get_updates"],
      "show": "send_*, get_updates"},
     {"label": "media ingest + transcription", "match": ["klaket_*"]},
+    # SymPy: exact arithmetic, symbolic algebra/calculus, equation solving,
+    # linear algebra, statistics. Deliberately NOT in MCP_LITE_FLAT_TOOLS:
+    # five more schemas on every turn cost more than they save, and the map
+    # line below is enough for the model to search for them.
+    # Explicit names, not "math_*": the map is the only discovery signal the
+    # model gets, so it has to say WHICH operations exist (a generic prefix
+    # gets it to search, but not to look for a determinant or a derivative).
+    {"label": "math & algebra (SymPy)",
+     "match": ["math_eval", "math_algebra", "math_solve", "math_matrix",
+               "math_stats"],
+     "show": "math_eval, math_algebra, math_solve, math_matrix, math_stats"},
     {"label": "library docs", "match": ["resolve-library-id", "query-docs"]},
     {"label": "image analysis", "match": ["read_image"]},
 ]
@@ -1312,16 +1340,24 @@ def meta_tools():
                 "and its arguments. ALWAYS call this before acting: the schemas are "
                 "not in the prompt, so you must not guess a tool name or its "
                 "arguments. The list is the DOMAINS behind this proxy, not the whole "
-                "catalogue: search even when nothing there seems to fit."),
+                "catalogue: search even when nothing there seems to fit. Math and "
+                "algebra are in the catalogue too: for a calculation, a "
+                "simplification, a derivative or integral, an equation/system, a "
+                "matrix or statistics, describe that ACTION (e.g. 'solve the "
+                "equation x^2=4', 'derivative of sin(x)', '3x3 determinant') and "
+                "run_tool the math tool it returns."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
                         "description": "The ACTION you need, in English: 'search the "
-                                       "web for X', 'read this URL', 'send a telegram "
-                                       "message', 'query semantic memory'. Never the "
-                                       "user's question verbatim."},
+                                       "web for X', 'read this URL', 'solve the "
+                                       "equation x^2=4', 'simplify an expression', "
+                                       "'derivative of sin(x)', 'matrix determinant', "
+                                       "'mean of a list', 'send a telegram message', "
+                                       "'query semantic memory'. Never the user's "
+                                       "question verbatim."},
                     "k": {"type": "integer", "minimum": 1, "maximum": 8, "default": TOP_K,
                           "description": "how many schemas to return (default %d)" % TOP_K},
                     "names_only": {"type": "boolean", "default": False,
@@ -1337,8 +1373,8 @@ def meta_tools():
                 "Execute a catalogue tool by its exact name, with a JSON arguments "
                 "object that matches the schema find_tool returned. This is the only "
                 "way to obtain real data: web results, page content, sent messages, "
-                "memory. The result is returned verbatim (text, images, structured "
-                "content)."),
+                "memory, computed math results. The result is returned verbatim "
+                "(text, images, structured content)."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
