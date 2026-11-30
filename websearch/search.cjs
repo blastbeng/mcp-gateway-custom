@@ -9,6 +9,22 @@
  * make every query wait for its timeout. This is the difference between
  * "sometimes slow" and "hangs" in an agent loop.
  *
+ * Two rules keep the *quality* from falling apart silently (measured 30 Nov
+ * 2026, "asciugatrici LG profondita 47 cm":
+ *   it.anotepad.com / onlinenotepad.io / "Firefox 47 release notes"):
+ *
+ *   1. every lane result must mention a meaningful query token. Without that
+ *      gate a lane that merely shares a number with the query reaches the
+ *      model - and the 24 h cache.
+ *   2. a pacing wait is waited, not skipped. DuckDuckGo is paced at 3 s; the
+ *      old code threw instead of sleeping, so the second search of any agent
+ *      loop fell through to Bing, whose empty SERP on this IP is notepad spam.
+ *      Skipping a lane is only correct when the wait does not fit the budget.
+ *
+ * A payload whose only results come from the keyless tail (SearXNG's mwmbl/
+ * wiby + site APIs, Wikipedia, Stack Exchange, HN) is not cached either: those
+ * lanes are the graceful degradation, not an answer worth serving for a day.
+ *
  *   duckduckgo    html.duckduckgo.com through Chromium (best coverage, ~2-4 s)
  *   bing          real Chromium SERP with form=QBLH (throttles this IP)
  *   marginalia    real Chromium SERP, own independent index (small web)
@@ -93,8 +109,19 @@ function ensureDir(dir) {
   }
 }
 
+// CACHE_VERSION is part of the key on purpose: a change in the merger (here,
+// the relevance gate and the no-weak-lane rule) must not keep serving payloads
+// produced by the old one for a day. Old entries stay on disk and expire.
+const CACHE_VERSION = 2;
+
 function cacheKey({ query, count, freshness, site }) {
-  const material = JSON.stringify({ q: query.toLowerCase(), count, freshness: freshness || '', site: site || '' });
+  const material = JSON.stringify({
+    v: CACHE_VERSION,
+    q: query.toLowerCase(),
+    count,
+    freshness: freshness || '',
+    site: site || '',
+  });
   return crypto.createHash('sha256').update(material).digest('hex').slice(0, 32);
 }
 
@@ -260,6 +287,91 @@ function normalizeUrl(raw) {
   }
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/* ------------------------------------------------------------- relevance --- */
+
+// Words that carry no subject: matching one of these says nothing about the
+// page. Both languages on purpose, the prompts this stack serves are Italian
+// and English and the tokeniser must not depend on which.
+const STOPWORDS = new Set(
+  ('a ad al alla alle allo an and are as at be by che chi con cui da dal dalla delle di '
+    + 'do does for from gli ha has have how il in io is it la le lo ma me mi ne nel nella '
+    + 'no non o of on or per piu qual quale quando se si sia sono su sul that the to un una '
+    + 'uno was what when where which who why with').split(/\s+/),
+);
+
+function fold(text) {
+  return String(text || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+/** Query words as {stem, long}: `long` marks the ones worth matching. */
+function queryTokens(query) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of fold(query).split(/[^a-z0-9]+/)) {
+    if (!raw || raw.length < 2 || STOPWORDS.has(raw)) continue;
+    const stem = raw.length > 6 ? raw.slice(0, 6) : raw; // cheap stemming
+    if (seen.has(stem)) continue;
+    seen.add(stem);
+    out.push({ stem, long: raw.length >= 4 });
+  }
+  return out;
+}
+
+/**
+ * Does `item` look like it is about the query?
+ *
+ * `strong` is a match on a word of 4+ letters, which is the subject: an
+ * "asciugatrici ... 47 cm" query must not match a page that only shares "47".
+ * Two short matches are accepted because a query made only of short tokens
+ * ("lg 47 cm") has no strong word at all.
+ */
+function relevance(item, tokens) {
+  if (!tokens.length) return { score: 0, strong: false };
+  const hay = fold(`${item.title} ${item.url} ${item.snippet}`);
+  let score = 0;
+  let strong = false;
+  for (const token of tokens) {
+    if (hay.includes(token.stem)) {
+      score += 1;
+      if (token.long) strong = true;
+    }
+  }
+  return { score, strong };
+}
+
+function isRelevant(item, tokens) {
+  if (!tokens.length) return true;
+  const rel = relevance(item, tokens);
+  return rel.strong || rel.score >= 2;
+}
+
+/* ---------------------------------------------------------------- pacing --- */
+
+/**
+ * Wait out a lane's minimum interval instead of skipping the lane.
+ *
+ * Returns the milliseconds actually spent waiting, so the caller can hand the
+ * remainder of its timeout to the real request. Throws (a non-failing
+ * `throttled`) only when the wait cannot fit.
+ */
+async function pace(budget, name, minIntervalMs, timeoutMs) {
+  const wait = budget.lastAt ? minIntervalMs - (Date.now() - budget.lastAt) : 0;
+  if (wait > 0) {
+    if (wait > timeoutMs - 1000) {
+      throw throttled(`${name} pacing: ${Math.ceil(wait / 1000)}s to go`);
+    }
+    log(`${name} pacing: waited ${wait}ms instead of skipping the lane`);
+    await sleep(wait);
+  }
+  budget.lastAt = Date.now();
+  return Math.max(0, wait);
+}
+
 function sanitizeQuery(raw) {
   const query = String(raw || '')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
@@ -375,19 +487,17 @@ async function laneDuckduckgo({ query, count, freshness, timeoutMs }) {
   if (ddgBudget.used >= DDG_MAX_PER_HOUR) {
     throw throttled(`duckduckgo hourly budget (${DDG_MAX_PER_HOUR}) exhausted`);
   }
-  if (ddgBudget.lastAt && now - ddgBudget.lastAt < DDG_MIN_INTERVAL_MS) {
-    const wait = Math.ceil((DDG_MIN_INTERVAL_MS - (now - ddgBudget.lastAt)) / 1000);
-    throw throttled(`duckduckgo pacing: ${wait}s to go`);
-  }
-
   ddgBudget.used += 1;
-  ddgBudget.lastAt = now;
+  // The 3 s interval is a politeness rule, not a failure: wait it out (measured
+  // 30 Nov 2026, a second search 2.5 s later threw and the query was served by
+  // Bing's notepad spam instead). Only a wait that cannot fit is skipped.
+  const waited = await pace(ddgBudget, 'duckduckgo', DDG_MIN_INTERVAL_MS, timeoutMs);
 
   const { items, noResults, blocked, diagnostic } = await duckduckgoSearch({
     query,
     count,
     freshness,
-    timeoutMs,
+    timeoutMs: Math.max(5000, timeoutMs - waited),
   });
   if (!items.length) {
     throw throttled(
@@ -426,15 +536,15 @@ async function laneBing({ query, count, freshness, timeoutMs }) {
   if (bingBudget.used >= BING_MAX_PER_HOUR) {
     throw throttled(`bing hourly budget (${BING_MAX_PER_HOUR}) exhausted`);
   }
-  if (bingBudget.lastAt && now - bingBudget.lastAt < BING_MIN_INTERVAL_MS) {
-    const wait = Math.ceil((BING_MIN_INTERVAL_MS - (now - bingBudget.lastAt)) / 1000);
-    throw throttled(`bing pacing: ${wait}s to go`);
-  }
-
   bingBudget.used += 1;
-  bingBudget.lastAt = now;
+  const waited = await pace(bingBudget, 'bing', BING_MIN_INTERVAL_MS, timeoutMs);
 
-  const { items, noResults, diagnostic } = await bingSearch({ query, count, freshness, timeoutMs });
+  const { items, noResults, diagnostic } = await bingSearch({
+    query,
+    count,
+    freshness,
+    timeoutMs: Math.max(5000, timeoutMs - waited),
+  });
   if (!items.length) {
     throw throttled(
       noResults
@@ -581,6 +691,9 @@ async function webSearch(input = {}) {
   const results = [];
   const seen = new Set();
   const laneReports = [];
+  // The subject words of the query, matched against every candidate. See
+  // `relevance`: a lane that only shares a number with the query is not a hit.
+  const tokens = queryTokens(query);
 
   for (const name of LANES) {
     if (results.length >= count) break;
@@ -602,10 +715,15 @@ async function webSearch(input = {}) {
     try {
       const items = await LANE_FUNCS[name]({ query: effectiveQuery, count, freshness, timeoutMs });
       const accepted = [];
+      let offTopic = 0;
       for (const item of items) {
         if (!item?.url || !item?.title) continue;
         const norm = normalizeUrl(item.url);
         if (!norm || seen.has(norm)) continue;
+        if (!isRelevant(item, tokens)) {
+          offTopic += 1;
+          continue;
+        }
         seen.add(norm);
         accepted.push({
           title: clip(item.title, 200),
@@ -621,7 +739,16 @@ async function webSearch(input = {}) {
         breakerOk(name);
         results.push(...accepted);
       }
-      laneReports.push({ name, status: accepted.length ? 'ok' : 'empty', ms, results: accepted.length });
+      // 'off-topic' is not a lane failure: the lane answered, it just answered
+      // about something else. Counting it as a strike would open the breaker on
+      // a working upstream.
+      laneReports.push({
+        name,
+        status: accepted.length ? 'ok' : offTopic ? 'off-topic' : 'empty',
+        ms,
+        results: accepted.length,
+        ...(offTopic ? { offTopic } : {}),
+      });
       lastRuns[name] = { at: new Date().toISOString(), ms, results: accepted.length };
     } catch (err) {
       const ms = Date.now() - laneStarted;
@@ -644,8 +771,18 @@ async function webSearch(input = {}) {
     lanes: laneReports,
   };
 
-  if (results.length) cacheSet(key, payload);
-  else payload.hint = 'No lane returned results. Try the searxng_web_search tool, or web_url_read on a known URL.';
+  // Only a payload with at least one real SERP hit is worth 24 h. The keyless
+  // tail (SearXNG's mwmbl/wiby + site APIs, Wikipedia, SE, HN) is the graceful
+  // degradation: caching it is how one throttled minute poisons a whole day.
+  const realSerp = results.some((r) => /^(duckduckgo|bing|marginalia)/.test(String(r.engine || '')));
+  if (results.length && (realSerp || results.length >= 3)) {
+    cacheSet(key, payload);
+  } else if (results.length) {
+    log('not caching: answered only by the keyless tail', results.length);
+    payload.hint = 'Only secondary lanes answered (no live SERP), so this result is not cached: retrying the same query may do better.';
+  } else {
+    payload.hint = 'No lane returned results. Try the searxng_web_search tool, or web_url_read on a known URL.';
+  }
 
   return { ...payload, cached: false, tookMs: Date.now() - started };
 }

@@ -437,7 +437,25 @@ Behaviour that makes it usable from an agent loop:
   concurrent tool calls cannot fight over the page or multiply RAM;
 - **no summaries, no truncation by engine** — every result carries `title`,
   `url`, `snippet` and the `engine` that produced it, and the reply reports the
-  per-lane outcome (`lanes: [{name, status, ms, results}]`).
+  per-lane outcome (`lanes: [{name, status, ms, results}]`);
+- **relevance gate** — a candidate is kept only when its title/url/snippet
+  contains a meaningful query word (4+ letters, accent-folded, 6-char stem), or
+  two shorter ones. Measured 30 Nov 2026, `asciugatrici LG profondita 47 cm`
+  fell through to Bing and came back with `it.anotepad.com` /
+  `onlinenotepad.io` / *"Firefox 47 release notes"* — pages that shared the
+  number `47` and nothing else, and the model read them as results. A lane that
+  answers only with off-topic pages is reported as `off-topic` (not `empty`),
+  which is **not** a failure and does not count towards its breaker;
+- **the pacing wait is waited** — `DDG_MIN_INTERVAL_S` (3 s) and
+  `BING_MIN_INTERVAL_S` (8 s) used to `throw`, so the second search of any agent
+  loop skipped DuckDuckGo and was served by Bing's empty SERP. The wait is now
+  slept (charged to `LANE_TIMEOUT_MS`) and a lane is skipped only when the wait
+  cannot fit;
+- **only a real SERP result is cached** — a payload answered by the keyless tail
+  alone (SearXNG's mwmbl/wiby + site APIs, Wikipedia, Stack Exchange, HN) is
+  returned with a `hint` and *not* cached, so one throttled minute cannot poison
+  the same query for 24 h. `CACHE_VERSION` is part of the cache key: a change in
+  the merger never keeps serving payloads produced by the previous one.
 
 `web_search_status` returns the lane list, breaker state, last run per lane and
 cache size — the first thing to look at when a search comes back thin.
