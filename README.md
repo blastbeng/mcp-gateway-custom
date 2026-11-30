@@ -231,8 +231,26 @@ needs no edit, no restart and no migration:
 {"ok":true,"tools":116,"semantic":true,"index_age_s":236,"checked_age_s":285,
  "digest":"09d76784c8f2","servers":["gateway"],
  "map":"116 tools: browser automation (Playwright + Chrome DevTools)…","map_chars":703,
+ "sse":{"status":"ok","age_s":5,"opens":1},
  "upstreams":[{"name":"gateway","session":true,"stateless":false,"ready":true}]}
 ```
+
+#### SSE GET: `200` or `405`, never a `5xx`
+
+Streamable HTTP lets a client open `GET /mcp` with `Accept: text/event-stream`
+for server→client messages. MCP clients treat **405** as "this server offers no
+stream" and carry on with plain POST; a **5xx** is a transport failure, and the
+client closes the whole connection over it. The proxy therefore relays the
+upstream stream when it can and answers **405** when it cannot:
+
+- it opens the upstream GET with `Upstream.sid` — the real session id, not the
+  `ensure()` boolean that used to be sent as `Mcp-Session-Id: True` and earned a
+  404 on every attempt (the old code surfaced that as a 502);
+- a 404/410 on the session (the gateway expired it) is healed once —
+  re-initialize, retry — and only then given up on;
+- the last outcome is in `/health` as `sse.status` (`ok`, `http_404`,
+  `no_session`, `error`, …), `sse.age_s` and `sse.opens`, so a client that keeps
+  reconnecting can be diagnosed without packet capture.
 
 #### Adding an upstream
 
@@ -726,6 +744,18 @@ same catalogue, two tools, no prompt cost. Use the **same** bearer token as the
 gateway (`MCP_GATEWAY_AUTH_TOKEN`): the proxy only ever hands it the two
 meta-tools, and holds the upstream tokens itself. `/health` is unauthenticated
 so the container healthcheck works.
+
+**`Attempted to send a request from a closed client` (AiderDesk).** This is the
+client, not the stack: `@ai-sdk/mcp` marks its MCP client closed on any failed
+`initialize()` (a stack restart does exactly that) and `isClosed` is forever —
+AiderDesk then reuses that dead client from its pool and every tool call answers
+"closed client", Telegram included, until the process is told to reconnect.
+Nothing here crashes or OOMs (the telegram child runs `--memory 2Gb --init` and
+has never been OOM-killed): open **Settings → MCP Servers** and reload the
+`gateway` server (or start a new task) to rebuild the connector. `GET /mcp`
+answering 502 on every attempt — the bug fixed above — was one trigger of that
+failed initialize, so a client connecting to a freshly restarted stack now
+initializes on the first try.
 
 ## Security notes
 

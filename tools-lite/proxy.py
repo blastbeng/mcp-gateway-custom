@@ -2106,6 +2106,61 @@ def _end_request():
         _last_activity = time.monotonic()
 
 
+# State of the optional streamable-HTTP GET relay, surfaced in /health: a client
+# that asks for SSE must get 200 or 405, never a 5xx (see do_GET).
+_sse_lock = threading.Lock()
+_sse = {"status": "unknown", "at": 0.0, "opens": 0}
+
+
+def _sse_state(status):
+    with _sse_lock:
+        _sse["status"] = status
+        _sse["at"] = time.time()
+        if status == "ok":
+            _sse["opens"] += 1
+
+
+def _open_sse(up):
+    """Open the upstream's streamable-HTTP GET stream; None when not offered.
+
+    The returned response is relayed verbatim by the handler. The session id
+    must come from `up.sid`: `ensure()` only says whether a session exists, so
+    using its return value as a header sent "True" and the gateway answered
+    404 - which the client sees as a dead transport. A 404/410 on the session
+    (the gateway expires idle ones) is healed once and retried.
+    """
+    if not up.ensure():
+        _sse_state("no_session")
+        return None
+    for attempt in (1, 2):
+        req = urllib.request.Request(up.url, method="GET")
+        req.add_header("Accept", "text/event-stream")
+        req.add_header("Cache-Control", "no-cache")
+        if up.sid:
+            req.add_header("Mcp-Session-Id", up.sid)
+        if up.token:
+            req.add_header("Authorization", "Bearer " + up.token)
+        try:
+            resp = urllib.request.urlopen(req, timeout=3600)
+            _sse_state("ok")
+            return resp
+        except urllib.error.HTTPError as e:
+            _sse_state("http_%s" % e.code)
+            if e.code in (404, 410) and attempt == 1:
+                log("sse: %s answered HTTP %s, re-initializing" % (up.name, e.code))
+                if not up.ensure(force=True):
+                    _sse_state("init_failed")
+                    return None
+                continue
+            log("sse: %s answered HTTP %s" % (up.name, e.code))
+            return None
+        except Exception as e:
+            _sse_state("error")
+            log("sse: %s unreachable (%s)" % (up.name, e))
+            return None
+    return None
+
+
 def _idle_sweeper():
     while True:
         time.sleep(IDLE_SWEEP)
@@ -2213,6 +2268,11 @@ class Handler(BaseHTTPRequestHandler):
                 # client round trip. Memoized: it costs nothing here.
                 "map": CATALOG.map_line(),
                 "map_chars": len(CATALOG.map_line()),
+                # Last outcome of a streamable-HTTP GET on /mcp: a client
+                # asking for SSE must be answered 200 or 405, never a 5xx.
+                "sse": {"status": _sse["status"],
+                        "age_s": (int(time.time() - _sse["at"]) if _sse["at"] else None),
+                        "opens": _sse["opens"]},
                 "upstreams": [{"name": u.name, "session": bool(u.sid),
                                "stateless": u.stateless, "ready": u.ready}
                               for u in UPSTREAMS]}).encode()
@@ -2228,20 +2288,12 @@ class Handler(BaseHTTPRequestHandler):
                                         "digest": (CATALOG._digest or "")[:12]}).encode())
             return
         # Streamable-HTTP GET: relay the first upstream's SSE stream verbatim.
-        up = UPSTREAMS[0]
-        sid = up.ensure()
-        if sid is None:
-            self._send(502, b"upstream unavailable", "text/plain")
-            return
-        req = urllib.request.Request(up.url, method="GET")
-        req.add_header("Accept", "text/event-stream")
-        req.add_header("Mcp-Session-Id", sid)
-        if up.token:
-            req.add_header("Authorization", "Bearer " + up.token)
-        try:
-            resp = urllib.request.urlopen(req, timeout=3600)
-        except Exception as e:
-            self._send(502, str(e).encode(), "text/plain")
+        resp = _open_sse(UPSTREAMS[0])
+        if resp is None:
+            # MCP clients treat 405 as "this server offers no SSE stream" and
+            # keep using plain POST; a 5xx is a transport failure that closes
+            # the whole client. So this branch never answers 502.
+            self._send(405, b"SSE stream not offered by the upstream", "text/plain")
             return
         self.send_response(resp.status)
         self.send_header("Content-Type", "text/event-stream")
