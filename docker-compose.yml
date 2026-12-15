@@ -4,7 +4,14 @@ services:
     image: docker:cli
     container_name: mcp-image-checker
     mem_limit: 128m
-    restart: no
+    # unless-stopped, not "no": this container is now also the gateway's
+    # watchdog, and a watchdog that dies quietly is worse than no watchdog.
+    restart: unless-stopped
+    # NOTE the unit runs `up --abort-on-container-exit`, so *recreating or
+    # removing* this container tears the whole stack down (a plain
+    # `docker restart` does not): apply changes with
+    # `systemctl restart docker-compose@mcp` and expect a full bounce. The
+    # watchdog below heals the gateway the same way — restart, never recreate.
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./onionclaw:/opt/onionclaw:ro
@@ -26,6 +33,12 @@ services:
       - /:/host:ro
     environment:
       CHECK_INTERVAL: "86400"
+      # This loop is also the gateway's watchdog: every WATCH_INTERVAL it asks
+      # the RUNNING gateway whether it started with a dead server ("Can't
+      # start"), and HEAL_MIN_GAP bounds how often a forced pass/restart may
+      # happen, so a build that keeps failing cannot become a restart loop.
+      WATCH_INTERVAL: "120"
+      HEAL_MIN_GAP: "900"
       # Playwright MCP stable tracking (see the block at the end of the loop):
       # 1 = follow the newest stable @playwright/mcp tag on MCR, 0 = keep the
       # pinned version. PW_DRY_RUN=1 only prints what it would do.
@@ -36,7 +49,32 @@ services:
       - sh
       - -c
       - |
+        # The gateway spawns its stdio children ONCE, at startup: a server whose
+        # image is missing at that moment is disabled for the whole run (log:
+        # "Can't start <server>: failed to connect: calling initialize: EOF")
+        # and the catalogue behind mcp-tools-lite silently shrinks (10 servers /
+        # 121 tools -> 4 / 20 after a `docker system prune -af`). These helpers
+        # let this loop notice that and restart the gateway by itself as soon as
+        # the images are back, so no manual restart is ever needed.
+        GW_IMAGES="isokoliuk/mcp-searxng:latest mcp/fetch:latest mcp/chroma:latest onionclaw-mcp:latest model-council-mcp:latest telegram-notify-mcp:latest playwright-mcp:latest chrome-devtools-mcp:latest local-image-reader-mcp:latest math-mcp:latest websearch-mcp:latest klaket-mcp:latest"
+
+        gw_dead() {
+          docker inspect mcp-gateway >/dev/null 2>&1 || return 1
+          docker logs --since "$$(docker inspect -f '{{.State.StartedAt}}' mcp-gateway)" mcp-gateway 2>&1 \
+            | grep -q "Can't start"
+        }
+
+        gw_images_ok() {
+          for img in $$GW_IMAGES; do
+            docker image inspect "$$img" >/dev/null 2>&1 || return 1
+          done
+          return 0
+        }
+
+        HEALS=0
         while true; do
+          PASS_START=$$(date +%s)
+          gw_dead || HEALS=0
           echo "=== MCP image check: $$(date) ==="
 
           for image in \
@@ -305,8 +343,42 @@ services:
               || echo "ERROR building torproxy:latest"
           fi
 
-          echo "Next check in $${CHECK_INTERVAL}s"
-          sleep "$${CHECK_INTERVAL}"
+          # Self-heal: the pass above has restored whatever was missing. If the
+          # CURRENT gateway run still carries servers that failed to start, the
+          # images are now there and only a restart can re-enumerate them.
+          if gw_dead; then
+            if ! gw_images_ok; then
+              echo "WARN: gateway has dead servers and some gateway images are still missing; NOT restarting (see the build errors above)"
+            elif [ "$$HEALS" -ge "$${MAX_HEALS:-3}" ]; then
+              echo "WARN: gateway still starts with dead servers after $$HEALS restarts; leaving it alone, needs a manual look"
+            else
+              echo "HEAL: gateway started without some servers and the images are back -> restarting it"
+              if docker restart mcp-gateway >/dev/null; then
+                sleep "$${HEAL_SETTLE:-20}"
+                # tools-lite keeps a cached catalogue index (TTL 1h): recreate it
+                # so the surface is complete at once, not after the next refresh.
+                docker restart mcp-tools-lite >/dev/null 2>&1 \
+                  && echo "HEAL: mcp-tools-lite restarted (catalogue index rebuilt)"
+              else
+                echo "ERROR: restarting mcp-gateway failed"
+              fi
+              HEALS=$$((HEALS + 1))
+            fi
+          fi
+
+          # Watch instead of a blind 24h sleep: if the gateway ends up with a
+          # dead server again (a prune after this pass, a child that fails), run
+          # the pass immediately so the images are restored without waiting a day.
+          echo "Next full pass in $${CHECK_INTERVAL}s, watching every $${WATCH_INTERVAL}s"
+          WAITED=0
+          while [ "$$WAITED" -lt "$${CHECK_INTERVAL}" ]; do
+            sleep "$${WATCH_INTERVAL}"
+            WAITED=$$((WAITED + $${WATCH_INTERVAL}))
+            if gw_dead && [ $$(( $$(date +%s) - PASS_START )) -ge "$${HEAL_MIN_GAP}" ]; then
+              echo "WATCH: gateway is running with dead servers -> running the full pass now"
+              break
+            fi
+          done
         done
 
   # Locally built (see torproxy/Dockerfile) because dperson/torproxy:latest is
